@@ -392,6 +392,10 @@ CREATE TABLE IF NOT EXISTS ips (
 	if err := s.addColumnIfMissing(ctx, "domains", "proxy_target", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return fmt.Errorf("migrate domains.proxy_target: %w", err)
 	}
+	// A restricted forward: only this path prefix reaches proxy_target.
+	if err := s.addColumnIfMissing(ctx, "domains", "forward_prefix", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return fmt.Errorf("migrate domains.forward_prefix: %w", err)
+	}
 	if err := s.addColumnIfMissing(ctx, "domains", "php_settings", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
 		return fmt.Errorf("migrate domains.php_settings: %w", err)
 	}

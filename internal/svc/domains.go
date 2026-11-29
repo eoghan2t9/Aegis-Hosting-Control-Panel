@@ -57,6 +57,42 @@ type CreateOptions struct {
 	// and belongs to the same owner before passing this through — Create
 	// itself just persists it.
 	ParentDomainID int64 `json:"-"`
+	// Bare creates the domain without a DNS zone, FTP account or webftp sub-domain (see Domains.Forward).
+	Bare bool `json:"-"`
+}
+
+// Forward makes domain a restricted forward (see goforward.go), creating it bare if it doesn't exist yet. An
+// existing domain is only changed if it already is one, so that a website can't be replaced by mistake.
+func (d *Domains) Forward(ctx context.Context, user *store.User, domain, target, prefix string) (*store.Domain, error) {
+	if err := ValidateForward(target, prefix, d.Cfg.ListenAddr); err != nil {
+		return nil, err
+	}
+	if active := d.Web.Active(); active != "go" {
+		return nil, fmt.Errorf("a restricted forward needs the native go web server (active: %s)", active)
+	}
+	dom, err := d.Store.GetDomainByName(ctx, NormalizeDomain(domain))
+	created := false
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		if dom, _, err = d.Create(ctx, user, domain, CreateOptions{Bare: true}); err != nil {
+			return nil, err
+		}
+		created = true
+	case err != nil:
+		return nil, err
+	case dom.ForwardPrefix == "" || dom.UserID != user.ID:
+		return nil, fmt.Errorf("%s already exists and is not a forward of %s", dom.Domain, user.Username)
+	}
+	if err := d.Store.SetDomainForward(ctx, dom.ID, target, prefix); err != nil {
+		if created {
+			_ = d.Store.DeleteDomain(ctx, dom.ID)
+		}
+		return nil, err
+	}
+	if err := d.Apply(ctx, dom.ID); err != nil {
+		return nil, err
+	}
+	return d.Store.GetDomain(ctx, dom.ID)
 }
 
 // UserHome returns the home directory for a panel user.
@@ -251,7 +287,7 @@ func (d *Domains) Create(ctx context.Context, user *store.User, domain string, o
 	// usable without DNS (an admin can point records at it externally, or
 	// add a zone later from the DNS tab), so a failure here doesn't roll
 	// back the domain the way a PHP/web-config failure does above.
-	if d.DNS != nil && (pkg == nil || pkg.AllowDNS) {
+	if !opts.Bare && d.DNS != nil && (pkg == nil || pkg.AllowDNS) {
 		if err := d.createDefaultZone(ctx, dom); err != nil {
 			slog.Warn("dns: auto zone-create failed", "domain", dom.Domain, "err", err)
 		}
@@ -260,7 +296,7 @@ func (d *Domains) Create(ctx context.Context, user *store.User, domain string, o
 	// Auto-provision a dedicated FTP account chrooted to this domain, same
 	// best-effort treatment as DNS above.
 	var ftpResult *ProvisionedFTP
-	if d.FTP != nil && (pkg == nil || pkg.AllowFTP) {
+	if !opts.Bare && d.FTP != nil && (pkg == nil || pkg.AllowFTP) {
 		acct, password, err := d.createDefaultFTP(ctx, user, dom)
 		if err != nil {
 			slog.Warn("ftp: auto account-create failed", "domain", dom.Domain, "err", err)

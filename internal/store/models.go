@@ -111,6 +111,9 @@ type Domain struct {
 	// Docker container (or any future non-PHP app) attaches to a domain. Set
 	// and cleared by svc.Docker, never edited directly through the domain API.
 	ProxyTarget string `json:"proxy_target,omitempty"`
+	// ForwardPrefix, when set (e.g. "/api/"), makes this a restricted forward: only that path prefix reaches
+	// ProxyTarget, over HTTPS, and nothing else is served (see svc/goforward.go). Set by `aegisctl domain forward`.
+	ForwardPrefix string `json:"forward_prefix,omitempty"`
 	// PHPSettings holds per-domain php.ini overrides (memory_limit,
 	// upload_max_filesize, etc.) written into this domain's isolated FPM
 	// pool by svc.PHP.EnsurePool. Keys are restricted to

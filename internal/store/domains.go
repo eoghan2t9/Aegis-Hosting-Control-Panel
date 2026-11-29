@@ -13,7 +13,7 @@ import (
 // its own join.
 const domainCols = `d.id, d.user_id, d.domain, d.document_root, d.php_version, d.webserver, d.ssl_enabled,
 	d.ssl_cert_path, d.ssl_key_path, d.ssl_provider, d.ssl_auto_renew, d.proxy_target, d.php_settings,
-	d.ip_id, COALESCE(ip.address, ''), COALESCE(u.username, ''), d.parent_domain_id, d.created_at, d.perf_settings, d.php_paths, d.php_autoswitch`
+	d.ip_id, COALESCE(ip.address, ''), COALESCE(u.username, ''), d.parent_domain_id, d.created_at, d.perf_settings, d.php_paths, d.php_autoswitch, d.forward_prefix`
 
 func scanDomain(row interface{ Scan(...any) error }) (*Domain, error) {
 	var d Domain
@@ -22,7 +22,7 @@ func scanDomain(row interface{ Scan(...any) error }) (*Domain, error) {
 	if err := row.Scan(&d.ID, &d.UserID, &d.Domain, &d.DocumentRoot, &d.PHPVersion,
 		&d.WebServer, &enabled, &d.SSLCertPath, &d.SSLKeyPath, &d.SSLProvider,
 		&autoRenew, &d.ProxyTarget, &phpSettings, &d.IPID, &d.IPAddress, &d.Username,
-		&d.ParentDomainID, &created, &perfSettings, &phpPaths, &autoSwitch); err != nil {
+		&d.ParentDomainID, &created, &perfSettings, &phpPaths, &autoSwitch, &d.ForwardPrefix); err != nil {
 		return nil, wrapErr(err)
 	}
 	_ = json.Unmarshal([]byte(perfSettings), &d.Perf)
@@ -127,6 +127,13 @@ func (s *Store) UpdateDomain(ctx context.Context, d *Domain) error {
 // other domain field a concurrent request might be changing.
 func (s *Store) SetDomainProxyTarget(ctx context.Context, domainID int64, target string) error {
 	_, err := s.db.ExecContext(ctx, "UPDATE domains SET proxy_target=? WHERE id=?", target, domainID)
+	return wrapErr(err)
+}
+
+// SetDomainForward makes a domain a restricted forward. Target and prefix are written together, so there is no
+// moment in which the target is set without its restriction.
+func (s *Store) SetDomainForward(ctx context.Context, domainID int64, target, prefix string) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE domains SET proxy_target=?, forward_prefix=? WHERE id=?", target, prefix, domainID)
 	return wrapErr(err)
 }
 

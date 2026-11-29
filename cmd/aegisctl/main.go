@@ -52,6 +52,8 @@ Domains, DNS, SSL
   domain add USER DOMAIN [--php 8.3]
   domain list [USER]
   domain delete DOMAIN
+  domain forward --to 127.0.0.1:PORT --only /PATH/ USER DOMAIN
+                                            (HTTPS only, nothing else served; restart aegis afterwards)
   dns sync DOMAIN
   ssl issue DOMAIN [--challenge http|dns]
 
@@ -599,6 +601,25 @@ func cmdDomain(ctx context.Context, args []string) error {
 	}
 	defer st.Close()
 	switch args[0] {
+	case "forward":
+		fs := flag.NewFlagSet("domain forward", flag.ExitOnError)
+		to := fs.String("to", "", "local target, 127.0.0.1:PORT")
+		only := fs.String("only", "", "the only path prefix passed on, e.g. /api/")
+		fs.Parse(args[1:])
+		if fs.NArg() != 2 || *to == "" || *only == "" {
+			return fmt.Errorf("domain forward --to 127.0.0.1:PORT --only /PATH/ USER DOMAIN")
+		}
+		u, err := mustUser(ctx, st, fs.Arg(0))
+		if err != nil {
+			return err
+		}
+		dom, err := ss.domains.Forward(ctx, u, fs.Arg(1), *to, *only)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%s forwards only %s to %s (https only)\nrestart aegis for the running web server to pick it up: systemctl restart aegis\n",
+			dom.Domain, dom.ForwardPrefix, dom.ProxyTarget)
+		return nil
 	case "add":
 		fs := flag.NewFlagSet("domain add", flag.ExitOnError)
 		php := fs.String("php", "", "php version")

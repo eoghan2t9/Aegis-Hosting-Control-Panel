@@ -84,6 +84,8 @@ type GoRoute struct {
 	// ProxyTarget, when set, makes serveGoRoute reverse-proxy every request
 	// there instead of serving Root/PHP — mirrors Domain.ProxyTarget.
 	ProxyTarget string `json:"proxy_target,omitempty"`
+	// ForwardPrefix, when set, limits the proxy to one path prefix (see goforward.go); mirrors Domain.ForwardPrefix.
+	ForwardPrefix string `json:"forward_prefix,omitempty"`
 	// Owner is the system account that owns Root. Static files are opened and
 	// stat'ed as this account (see openDocFile), never as the panel's root.
 	Owner string `json:"owner,omitempty"`
@@ -253,7 +255,12 @@ func (w *WebServer) Apply(d *store.Domain, aliases []string, systemUser string) 
 	if w.IsSuspended != nil && w.IsSuspended(systemUser) {
 		sd := *d
 		sd.ProxyTarget = SuspendedAddr
+		sd.ForwardPrefix = "" // every path shows the suspended page
 		d = &sd
+	}
+	// Only the native server enforces a restricted forward. Any other would pass every path on: refuse instead.
+	if d.ForwardPrefix != "" && w.Active() != "go" {
+		return fmt.Errorf("webserver: %s forwards only %s, which needs the native go web server (active: %s)", d.Domain, d.ForwardPrefix, w.Active())
 	}
 	switch w.Active() {
 	case "nginx":
@@ -904,6 +911,8 @@ func (w *WebServer) applyGo(d *store.Domain, aliases []string, systemUser string
 		ProxyTarget: d.ProxyTarget,
 		Owner:       systemUser,
 		Perf:        d.Perf,
+
+		ForwardPrefix: d.ForwardPrefix,
 
 		PHPAutoSwitch: d.PHPAutoSwitch,
 	}

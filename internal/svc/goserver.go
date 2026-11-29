@@ -58,12 +58,19 @@ func (w *WebServer) GoHandler() http.Handler {
 			defer gz.Close()
 			out = gz
 		}
+		logged := r
+		if route.ForwardPrefix != "" {
+			logged = forwardLogRequest(route.ForwardPrefix, r) // taken before serving, which may rewrite r
+		}
 		w.serveGoRoute(out, r, route)
-		logAccess(route.Domain, r, rec.status, rec.size, time.Since(start))
+		logAccess(route.Domain, logged, rec.status, rec.size, time.Since(start))
 		if phpErr := rec.Header().Get("X-Aegis-Php-Error"); rec.status >= 500 || phpErr != "" {
 			msg := phpErr
+			if route.ForwardPrefix != "" {
+				msg = "" // the app behind the forward doesn't get to write into this log
+			}
 			if msg == "" {
-				msg = fmt.Sprintf("%s %s -> %d", r.Method, r.URL.RequestURI(), rec.status)
+				msg = fmt.Sprintf("%s %s -> %d", logged.Method, logged.URL.RequestURI(), rec.status)
 			}
 			logError(route.Domain, msg)
 		}
@@ -320,6 +327,10 @@ func staticCacheable(name string) bool {
 }
 
 func (w *WebServer) serveGoRoute(rw http.ResponseWriter, r *http.Request, route GoRoute) {
+	if route.ForwardPrefix != "" { // before anything else: such a domain serves nothing but its forward
+		w.serveForward(rw, r, route)
+		return
+	}
 	if route.ProxyTarget != "" {
 		w.proxyGoRoute(rw, r, route.ProxyTarget)
 		return
