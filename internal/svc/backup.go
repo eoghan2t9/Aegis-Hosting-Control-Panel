@@ -67,6 +67,12 @@ func NewBackup(cfg *config.Config, st *store.Store, db *Databases, ftp *FTP, web
 	return &Backup{Cfg: cfg, Store: st, DB: db, FTP: ftp, Web: web, PHP: php, Auth: auth, Cipher: cipher}
 }
 
+// backupTarTimeout bounds each tar run of a backup or restore. It has to cover
+// a whole home directory: gzip runs at roughly 50-100 MB/s on one core, so an
+// account of ~100 GB needs 20-35 minutes and the old 15 minute limit killed it
+// half way. The limit only exists to stop a wedged tar, not to cap account size.
+const backupTarTimeout = 6 * time.Hour
+
 func (b *Backup) stamp() string { return time.Now().UTC().Format("20060102-150405") }
 
 // Create makes a backup of all users (scope=full) or one user (scope=user).
@@ -114,7 +120,7 @@ func (b *Backup) Create(ctx context.Context, scope string, userID int64) (*Backu
 
 	name := fmt.Sprintf("aegis-%s-%s.tar.gz", scope, b.stamp())
 	outPath := filepath.Join(b.Cfg.BackupDir, name)
-	if _, err := RunTimeout(15*time.Minute, "tar", "czf", outPath, "-C", staging, "."); err != nil {
+	if _, err := RunTimeout(backupTarTimeout, "tar", "czf", outPath, "-C", staging, "."); err != nil {
 		return nil, fmt.Errorf("tar: %w", err)
 	}
 	_ = os.Chmod(outPath, 0o600)
@@ -138,7 +144,7 @@ func (b *Backup) collectUser(ctx context.Context, staging string, u *store.User)
 	if _, err := os.Stat(home); err == nil {
 		userStage := filepath.Join(staging, "users", u.Username)
 		_ = os.MkdirAll(userStage, 0o755)
-		if _, err := RunTimeout(15*time.Minute, "tar", "czf", filepath.Join(userStage, "home.tar.gz"), "-C", filepath.Dir(home), filepath.Base(home)); err != nil {
+		if _, err := RunTimeout(backupTarTimeout, "tar", "czf", filepath.Join(userStage, "home.tar.gz"), "-C", filepath.Dir(home), filepath.Base(home)); err != nil {
 			return nil, fmt.Errorf("home tar: %w", err)
 		}
 	}
@@ -229,7 +235,7 @@ func (b *Backup) Restore(ctx context.Context, path string) error {
 	}
 	defer os.RemoveAll(staging)
 
-	if _, err := RunTimeout(15*time.Minute, "tar", "xzf", path, "-C", staging); err != nil {
+	if _, err := RunTimeout(backupTarTimeout, "tar", "xzf", path, "-C", staging); err != nil {
 		return fmt.Errorf("extract: %w", err)
 	}
 	manifestData, err := os.ReadFile(filepath.Join(staging, "manifest.json"))
@@ -288,7 +294,7 @@ func (b *Backup) restoreUser(ctx context.Context, staging string, m *Manifest, m
 			home = filepath.Join(b.Cfg.HomeRoot, mu.Username)
 		}
 		_ = os.MkdirAll(home, 0o755)
-		if _, err := RunTimeout(15*time.Minute, "tar", "xzf", homeTar, "-C", filepath.Dir(home)); err != nil {
+		if _, err := RunTimeout(backupTarTimeout, "tar", "xzf", homeTar, "-C", filepath.Dir(home)); err != nil {
 			return fmt.Errorf("home restore: %w", err)
 		}
 		_, _ = RunTimeout(15*time.Second, "chown", "-R", OwnerSpec(mu.Username), home)
