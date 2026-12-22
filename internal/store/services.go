@@ -89,7 +89,7 @@ func (s *Store) UpdateSSLOrder(ctx context.Context, o *SSLOrder) error {
 // Renewables returns active orders whose certificates expire within days.
 func (s *Store) Renewables(ctx context.Context, days int) ([]*SSLOrder, error) {
 	cutoff := time.Now().UTC().AddDate(0, 0, days).Format(time.RFC3339)
-	rows, err := s.db.QueryContext(ctx, "SELECT "+sslCols+" FROM ssl_orders o LEFT JOIN domains d ON d.id = o.domain_id WHERE o.status IN ('issued','renewing') AND o.expires_at IS NOT NULL AND o.expires_at < ?", cutoff)
+	rows, err := s.db.QueryContext(ctx, "SELECT "+sslCols+" FROM ssl_orders o LEFT JOIN domains d ON d.id = o.domain_id WHERE o.status IN ('issued','renewing','pending','failed') AND o.expires_at IS NOT NULL AND o.expires_at < ?", cutoff)
 	if err != nil {
 		return nil, err
 	}

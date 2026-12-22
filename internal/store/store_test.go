@@ -275,3 +275,26 @@ func TestDomainPHPPathsRoundTrip(t *testing.T) {
 		t.Fatal("PHPAutoSwitch=false was not stored")
 	}
 }
+
+func TestRenewablesRetriesFailedRenewal(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	soon := time.Now().UTC().AddDate(0, 0, 3)
+	had := &SSLOrder{DomainID: 1, Status: "failed", Provider: "letsencrypt", Challenge: "http", ExpiresAt: &soon}
+	never := &SSLOrder{DomainID: 2, Status: "failed", Provider: "letsencrypt", Challenge: "http"}
+	for _, o := range []*SSLOrder{had, never} {
+		if err := s.CreateSSLOrder(ctx, o); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.UpdateSSLOrder(ctx, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.Renewables(ctx, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].DomainID != 1 {
+		t.Fatalf("Renewables = %+v, want only the order that had a certificate", got)
+	}
+}

@@ -131,7 +131,7 @@ func (s *SSL) Issue(ctx context.Context, domainID int64, challenge string, inclu
 	}
 
 	slog.Info("ssl: issuing certificate", "domain", dom.Domain, "challenge", challenge, "webftp", webftp != nil)
-	certRes, err := s.obtain(ctx, dom, challenge, webftp)
+	certRes, err := s.obtain(ctx, dom, challenge, webftp, user.Username)
 	if err != nil {
 		order.Status = "failed"
 		order.Error = err.Error()
@@ -212,7 +212,7 @@ func (s *SSL) Issue(ctx context.Context, domainID int64, challenge string, inclu
 
 // obtain drives the ACME flow. webftp, when non-nil, is included as an
 // additional SAN in the same certificate (see Issue).
-func (s *SSL) obtain(ctx context.Context, dom *store.Domain, challenge string, webftp *store.Domain) (*certificate.Resource, error) {
+func (s *SSL) obtain(ctx context.Context, dom *store.Domain, challenge string, webftp *store.Domain, owner string) (*certificate.Resource, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
@@ -240,7 +240,7 @@ func (s *SSL) obtain(ctx context.Context, dom *store.Domain, challenge string, w
 
 	switch challenge {
 	case "http":
-		if err := client.Challenge.SetHTTP01Provider(webrootProvider{root: dom.DocumentRoot}); err != nil {
+		if err := client.Challenge.SetHTTP01Provider(webrootProvider{root: dom.DocumentRoot, owner: owner}); err != nil {
 			return nil, err
 		}
 	case "dns":
@@ -279,19 +279,43 @@ func (s *SSL) obtain(ctx context.Context, dom *store.Domain, challenge string, w
 }
 
 // webrootProvider writes the ACME token into the site document root so the
-// active web server answers the challenge.
-type webrootProvider struct{ root string }
+// active web server answers the challenge. All I/O happens as the account that
+// owns the site: the web server reads the token with that identity, so a
+// root-owned file can be unreadable to it (a 404 that fails the renewal), and
+// writing as root would follow whatever symlink the customer put there.
+type webrootProvider struct {
+	root  string
+	owner string
+	runAs func(name string, fn func() error) error // test seam; nil = runAsAccount
+}
+
+func (w webrootProvider) as(fn func() error) error {
+	if w.runAs != nil {
+		return w.runAs(w.owner, fn)
+	}
+	return runAsAccount(w.owner, fn)
+}
 
 func (w webrootProvider) Present(domain, token, keyAuth string) error {
 	dir := filepath.Join(w.root, ".well-known", "acme-challenge")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(dir, token), []byte(keyAuth), 0o644)
+	return w.as(func() error {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+		path := filepath.Join(dir, token)
+		if err := os.WriteFile(path, []byte(keyAuth), 0o644); err != nil {
+			return err
+		}
+		// The umask or the directory's default ACL may have narrowed the mode.
+		// The token is public by design.
+		return os.Chmod(path, 0o644)
+	})
 }
 
 func (w webrootProvider) CleanUp(domain, token, keyAuth string) error {
-	_ = os.Remove(filepath.Join(w.root, ".well-known", "acme-challenge", token))
+	_ = w.as(func() error {
+		return os.Remove(filepath.Join(w.root, ".well-known", "acme-challenge", token))
+	})
 	return nil
 }
 
@@ -405,14 +429,17 @@ func (s *SSL) SelfSigned(ctx context.Context, domainID int64) (*store.SSLOrder, 
 // AutoRenew loops forever, renewing certificates that expire within 30 days.
 // Run in a goroutine by the server.
 func (s *SSL) AutoRenew(ctx context.Context) {
-	ticker := time.NewTicker(12 * time.Hour)
-	defer ticker.Stop()
+	// The first check runs soon after start: with only a 12h ticker, a panel
+	// restarted more often than that would never renew anything.
+	timer := time.NewTimer(2 * time.Minute)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			s.renewExpiring(ctx)
+			timer.Reset(12 * time.Hour)
 		}
 	}
 }
@@ -428,7 +455,7 @@ func (s *SSL) renewExpiring(ctx context.Context) {
 			continue
 		}
 		dom, err := s.Store.GetDomain(ctx, o.DomainID)
-		if err != nil {
+		if err != nil || !dom.SSLEnabled {
 			continue
 		}
 		// No explicit choice on a renewal — Issue's nil case preserves

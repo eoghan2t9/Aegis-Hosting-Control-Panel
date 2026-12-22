@@ -2,8 +2,8 @@ package svc
 
 import (
 	"context"
+	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -25,6 +25,9 @@ const SuspendedAddr = "127.0.0.1:8092"
 // certificate renewals keep working while the account is suspended.
 type SuspendedServer struct {
 	Store *store.Store
+
+	// read is a test seam; nil = readChallenge.
+	read func(owner, docroot, token string) ([]byte, error)
 }
 
 func NewSuspendedServer(st *store.Store) *SuspendedServer { return &SuspendedServer{Store: st} }
@@ -53,18 +56,39 @@ func (s *SuspendedServer) serve(rw http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// readChallenge reads a token file as the site's owner, confined to that
+// account's home. These handlers are unauthenticated and the panel is root, so a
+// plain read would follow a customer's symlink to any file on the host.
+func readChallenge(owner, docroot, token string) ([]byte, error) {
+	f, _, err := openDocFile(owner, filepath.Join(docroot, ".well-known", "acme-challenge", token))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, 4096))
+}
+
 // serveChallenge returns the ACME token file for host, if it has one.
 func (s *SuspendedServer) serveChallenge(rw http.ResponseWriter, r *http.Request, host, token string) {
 	if !acmeTokenRe.MatchString(token) {
 		http.NotFound(rw, r)
 		return
 	}
-	root := s.docrootFor(r.Context(), host)
-	if root == "" {
+	dom := s.domainFor(r.Context(), host)
+	if dom == nil {
 		http.NotFound(rw, r)
 		return
 	}
-	data, err := os.ReadFile(filepath.Join(root, ".well-known", "acme-challenge", token))
+	user, err := s.Store.GetUserByID(r.Context(), dom.UserID)
+	if err != nil {
+		http.NotFound(rw, r)
+		return
+	}
+	read := s.read
+	if read == nil {
+		read = readChallenge
+	}
+	data, err := read(user.Username, dom.DocumentRoot, token)
 	if err != nil {
 		http.NotFound(rw, r)
 		return
@@ -75,30 +99,30 @@ func (s *SuspendedServer) serveChallenge(rw http.ResponseWriter, r *http.Request
 	}
 }
 
-// docrootFor resolves a request host (a domain, its www form, one of its
-// aliases, or its webftp.<domain> subdomain) to the document root that
-// certificate challenges are written into.
-func (s *SuspendedServer) docrootFor(ctx context.Context, host string) string {
+// domainFor resolves a request host (a domain, its www form, one of its
+// aliases, or its webftp.<domain> subdomain) to the domain whose
+// document root certificate challenges are written into.
+func (s *SuspendedServer) domainFor(ctx context.Context, host string) *store.Domain {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	for _, name := range []string{host, strings.TrimPrefix(host, "www."), strings.TrimPrefix(host, "webftp.")} {
 		if d, err := s.Store.GetDomainByName(ctx, name); err == nil && d.DocumentRoot != "" {
-			return d.DocumentRoot
+			return d
 		}
 	}
 	doms, err := s.Store.ListDomains(ctx, 0)
 	if err != nil {
-		return ""
+		return nil
 	}
 	for _, d := range doms {
 		aliases, _ := s.Store.ListAliases(ctx, d.ID)
 		for _, a := range aliases {
 			if strings.EqualFold(a, host) {
-				return d.DocumentRoot
+				return d
 			}
 		}
 	}
-	return ""
+	return nil
 }
 
 // suspendedPage renders the page, in the panel's visual style. host is

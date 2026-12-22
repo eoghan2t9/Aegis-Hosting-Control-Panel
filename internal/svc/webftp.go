@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -365,7 +364,12 @@ func (w *WebFTP) handleACMEChallenge(rw http.ResponseWriter, r *http.Request) {
 		http.NotFound(rw, r)
 		return
 	}
-	data, err := os.ReadFile(filepath.Join(dom.DocumentRoot, ".well-known", "acme-challenge", token))
+	user, err := w.Store.GetUserByID(r.Context(), dom.UserID)
+	if err != nil {
+		http.NotFound(rw, r)
+		return
+	}
+	data, err := readChallenge(user.Username, dom.DocumentRoot, token)
 	if err != nil {
 		http.NotFound(rw, r)
 		return

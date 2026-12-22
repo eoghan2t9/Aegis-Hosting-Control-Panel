@@ -39,7 +39,12 @@ func newSuspendedFixture(t *testing.T) (*SuspendedServer, string) {
 	if err := os.WriteFile(filepath.Join(root, ".well-known", "acme-challenge", "tok_123-AB"), []byte("challenge-response"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	return NewSuspendedServer(st), root
+	srv := NewSuspendedServer(st)
+	// The real reader switches to the account, which needs root and a system user.
+	srv.read = func(_, docroot, token string) ([]byte, error) {
+		return os.ReadFile(filepath.Join(docroot, ".well-known", "acme-challenge", token))
+	}
+	return srv, root
 }
 
 func do(h http.Handler, method, host, path string) *httptest.ResponseRecorder {
