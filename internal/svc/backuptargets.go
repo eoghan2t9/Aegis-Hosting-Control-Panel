@@ -488,6 +488,12 @@ func (b *Backup) runScheduled(ctx context.Context) {
 	if enabled != "true" {
 		return
 	}
+	if !b.running.CompareAndSwap(false, true) {
+		slog.Warn("scheduled backup skipped", "err", ErrBackupRunning)
+		return
+	}
+	defer b.running.Store(false)
+	// Retention only touches the targets that received this backup.
 	info, err := b.Create(ctx, "full", 0)
 	if err != nil {
 		slog.Error("scheduled backup failed", "err", err)

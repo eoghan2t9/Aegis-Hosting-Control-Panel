@@ -1,10 +1,14 @@
 package api
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"aegis/internal/svc"
 )
 
 func (s *Server) handleBackupsList(w http.ResponseWriter, r *http.Request) {
@@ -38,17 +42,27 @@ func (s *Server) handleBackupsCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "user_id is required for user backups")
 		return
 	}
-	info, err := s.Backup.Create(r.Context(), scope, req.UserID)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+	// The audit entry is written when the backup ends, after this request.
+	later := r.WithContext(context.WithoutCancel(r.Context()))
+	err := s.Backup.Start(r.Context(), scope, req.UserID, func(info *svc.BackupInfo, err error) {
+		switch {
+		case info == nil:
+			s.audit(later, "backup.failed", "", "scope="+scope)
+		case err != nil:
+			s.audit(later, "backup.create", info.Name, "scope="+scope+" offsite=failed")
+		default:
+			s.audit(later, "backup.create", info.Name, "scope="+scope)
+		}
+	})
+	if errors.Is(err, svc.ErrBackupRunning) {
+		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
-	s.audit(r, "backup.create", info.Name, "scope="+scope)
-	_, errs := s.Backup.PushAll(r.Context(), info)
-	for _, err := range errs {
-		info.PushErrors = append(info.PushErrors, err.Error())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
 	}
-	writeJSON(w, http.StatusCreated, info)
+	writeJSON(w, http.StatusAccepted, map[string]string{"status": "started"})
 }
 
 func (s *Server) handleBackupsDownload(w http.ResponseWriter, r *http.Request) {

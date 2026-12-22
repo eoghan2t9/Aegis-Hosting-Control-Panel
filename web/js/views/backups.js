@@ -3,11 +3,6 @@ import { p } from "../base.js";
 import { api, qs } from "../api.js";
 import { icon, esc, toast, confirmDialog, promptDialog, fmtBytes, fmtAgo, pageHead, loading } from "../ui.js";
 
-function toastBackup(info) {
-  if (info.push_errors?.length) toast(`Backup ${info.name} created, but the offsite copy failed: ${info.push_errors.join("; ")}`, "err");
-  else toast("Backup created: " + info.name);
-}
-
 addRoute("/backups", {
   title: "Backups",
   icon: "archive",
@@ -57,8 +52,8 @@ addRoute("/backups", {
       const ok = await confirmDialog("Create a full backup of every account now? This can take a while on large servers.", { title: "Full backup", okText: "Start backup" });
       if (!ok) return;
       try {
-        const info = await api.post("/backups", { scope: "full" });
-        toastBackup(info);
+        await api.post("/backups", { scope: "full" });
+        toast("Backup started. It runs on the server; reload this page later to see the result.");
         refresh();
       } catch (ex) { toast(ex.message, "err"); }
     };
@@ -71,8 +66,8 @@ addRoute("/backups", {
       ]);
       if (!vals) return;
       try {
-        const info = await api.post("/backups", { scope: "user", user_id: +vals.user_id });
-        toastBackup(info);
+        await api.post("/backups", { scope: "user", user_id: +vals.user_id });
+        toast("Backup started. It runs on the server; reload this page later to see the result.");
         refresh();
       } catch (ex) { toast(ex.message, "err"); }
     };

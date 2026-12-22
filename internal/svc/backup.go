@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"aegis/internal/config"
@@ -27,6 +29,42 @@ type Backup struct {
 	PHP    *PHP
 	Auth   PasswordSetter
 	Cipher *Cipher
+
+	running atomic.Bool // one backup at a time: each needs disk for its staging
+}
+
+// ErrBackupRunning is returned when a backup is asked for while one is running.
+var ErrBackupRunning = errors.New("a backup is already running")
+
+// Start runs a backup in the background and returns at once. A backup takes far
+// longer than a browser waits for a reply, so it must not depend on the request
+// that asked for it. done, if set, is called with the outcome.
+func (b *Backup) Start(ctx context.Context, scope string, userID int64, done func(*BackupInfo, error)) error {
+	if !b.running.CompareAndSwap(false, true) {
+		return ErrBackupRunning
+	}
+	ctx = context.WithoutCancel(ctx)
+	go func() {
+		defer b.running.Store(false)
+		info, err := b.createAndPush(ctx, scope, userID)
+		if done != nil {
+			done(info, err)
+		}
+	}()
+	return nil
+}
+
+// createAndPush makes a backup and copies it to every enabled target,
+// recording a failure to create it on those targets.
+func (b *Backup) createAndPush(ctx context.Context, scope string, userID int64) (*BackupInfo, error) {
+	info, err := b.Create(ctx, scope, userID)
+	if err != nil {
+		slog.Error("backup failed", "scope", scope, "err", err)
+		b.recordFailure(ctx, "backup was not created: "+err.Error())
+		return nil, err
+	}
+	_, errs := b.PushAll(ctx, info)
+	return info, errors.Join(errs...)
 }
 
 // PasswordSetter is implemented by the auth manager; decoupled so backups can
@@ -61,8 +99,6 @@ type BackupInfo struct {
 	Name      string    `json:"name"`
 	Size      int64     `json:"size"`
 	CreatedAt time.Time `json:"created_at"`
-	// PushErrors lists the offsite targets that did not receive a new backup.
-	PushErrors []string `json:"push_errors,omitempty"`
 }
 
 func NewBackup(cfg *config.Config, st *store.Store, db *Databases, ftp *FTP, web *WebServer, php *PHP, auth PasswordSetter, cipher *Cipher) *Backup {
@@ -181,23 +217,25 @@ func (b *Backup) collectUser(ctx context.Context, staging string, u *store.User)
 
 	// FTP accounts.
 	ftpAccounts, err := b.Store.ListFTPAccounts(ctx, u.ID)
-	if err == nil {
-		mu.FTP = ftpAccounts
+	if err != nil {
+		return nil, fmt.Errorf("list ftp accounts: %w", err)
 	}
+	mu.FTP = ftpAccounts
 
 	// Databases: stage dumps into the staging dir.
 	databases, err := b.Store.ListDatabases(ctx, u.ID)
-	if err == nil {
-		for _, d := range databases {
-			dbDir := filepath.Join(staging, "users", u.Username, "databases")
-			_ = os.MkdirAll(dbDir, 0o755)
-			dumpPath := filepath.Join(dbDir, d.Server+"-"+d.Name+".sql")
-			if err := b.DB.Dump(ctx, d, dumpPath); err != nil {
-				return nil, fmt.Errorf("dump %s/%s: %w", d.Server, d.Name, err)
-			}
-		}
-		mu.Databases = redactDatabases(databases)
+	if err != nil {
+		return nil, fmt.Errorf("list databases: %w", err)
 	}
+	for _, d := range databases {
+		dbDir := filepath.Join(staging, "users", u.Username, "databases")
+		_ = os.MkdirAll(dbDir, 0o755)
+		dumpPath := filepath.Join(dbDir, d.Server+"-"+d.Name+".sql")
+		if err := b.DB.Dump(ctx, d, dumpPath); err != nil {
+			return nil, fmt.Errorf("dump %s/%s: %w", d.Server, d.Name, err)
+		}
+	}
+	mu.Databases = redactDatabases(databases)
 	return mu, nil
 }
 
