@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -111,6 +112,24 @@ func NewBackup(cfg *config.Config, st *store.Store, db *Databases, ftp *FTP, web
 // half way. The limit only exists to stop a wedged tar, not to cap account size.
 const backupTarTimeout = 6 * time.Hour
 
+// createArchive writes dir/member into the gzipped tar at out.
+func createArchive(out, dir, member string) error {
+	output, err := RunTimeout(backupTarTimeout, "tar", "czf", out, "-C", dir, member)
+	if err != nil && tarOnlyWarned(err) {
+		slog.Warn("files changed while being archived", "archive", filepath.Base(out), "tar", output)
+		return nil
+	}
+	return err
+}
+
+// tarOnlyWarned reports whether tar finished the archive and merely saw files
+// change underneath it, which is normal for sites that are serving traffic. GNU
+// tar exits 1 for that and 2 for a real failure; a killed tar has neither.
+func tarOnlyWarned(err error) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() == 1
+}
+
 func (b *Backup) stamp() string { return time.Now().UTC().Format("20060102-150405") }
 
 // Create makes a backup of all users (scope=full) or one user (scope=user).
@@ -162,7 +181,7 @@ func (b *Backup) Create(ctx context.Context, scope string, userID int64) (*Backu
 	// mistaken for a backup (or kept by retention as the newest full one).
 	partial := outPath + ".partial"
 	defer os.Remove(partial)
-	if _, err := RunTimeout(backupTarTimeout, "tar", "czf", partial, "-C", staging, "."); err != nil {
+	if err := createArchive(partial, staging, "."); err != nil {
 		return nil, fmt.Errorf("tar: %w", err)
 	}
 	if err := os.Chmod(partial, 0o600); err != nil {
@@ -194,7 +213,7 @@ func (b *Backup) collectUser(ctx context.Context, staging string, u *store.User)
 	if _, err := os.Stat(home); err == nil {
 		userStage := filepath.Join(staging, "users", u.Username)
 		_ = os.MkdirAll(userStage, 0o755)
-		if _, err := RunTimeout(backupTarTimeout, "tar", "czf", filepath.Join(userStage, "home.tar.gz"), "-C", filepath.Dir(home), filepath.Base(home)); err != nil {
+		if err := createArchive(filepath.Join(userStage, "home.tar.gz"), filepath.Dir(home), filepath.Base(home)); err != nil {
 			return nil, fmt.Errorf("home tar: %w", err)
 		}
 	}
