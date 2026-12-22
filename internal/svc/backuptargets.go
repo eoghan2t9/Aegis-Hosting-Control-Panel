@@ -1,13 +1,16 @@
 package svc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -36,6 +39,9 @@ type TargetConfig struct {
 	User     string `json:"user,omitempty"`
 	Password string `json:"password,omitempty"`
 	Path     string `json:"path,omitempty"`
+	// HostKey is the server's SSH public key in authorized_keys form, pinned on
+	// first connection. A different key afterwards is refused.
+	HostKey string `json:"host_key,omitempty"`
 }
 
 // CreateBackupTarget validates, encrypts and stores a new offsite target.
@@ -66,7 +72,19 @@ func (b *Backup) DeleteBackupTarget(ctx context.Context, id int64) error {
 }
 
 func (b *Backup) ListBackupTargets(ctx context.Context) ([]*store.BackupTarget, error) {
-	return b.Store.ListBackupTargets(ctx)
+	targets, err := b.Store.ListBackupTargets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range targets {
+		if t.Kind != store.BackupKindSFTP {
+			continue
+		}
+		if cfg, err := b.decodeTarget(t); err == nil {
+			t.HostFingerprint = hostFingerprint(cfg.HostKey)
+		}
+	}
+	return targets, nil
 }
 
 func (b *Backup) decodeTarget(t *store.BackupTarget) (TargetConfig, error) {
@@ -100,7 +118,7 @@ func (b *Backup) TestTarget(ctx context.Context, t *store.BackupTarget) error {
 		}
 		return nil
 	case store.BackupKindSFTP:
-		cli, closeFn, err := sftpClient(cfg)
+		cli, closeFn, err := b.openSFTP(ctx, t, cfg)
 		if err != nil {
 			return err
 		}
@@ -126,33 +144,143 @@ func s3Client(cfg TargetConfig) (*minio.Client, error) {
 	})
 }
 
-func sftpClient(cfg TargetConfig) (*sftp.Client, func(), error) {
+// sftpClient connects to an sftp target. With cfg.HostKey set only that key is
+// accepted; without it the offered key is returned so the caller can pin it.
+// The key is checked during key exchange, before the password is sent.
+func sftpClient(cfg TargetConfig) (*sftp.Client, func(), string, error) {
 	if cfg.Host == "" || cfg.User == "" {
-		return nil, nil, errors.New("host and user are required")
+		return nil, nil, "", errors.New("host and user are required")
 	}
 	port := cfg.Port
 	if port == 0 {
 		port = 22
 	}
+	check, algos, err := hostKeyPolicy(cfg.HostKey)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	var seen string
 	conn, err := ssh.Dial("tcp", net.JoinHostPort(cfg.Host, fmt.Sprint(port)), &ssh.ClientConfig{
-		User:            cfg.User,
-		Auth:            []ssh.AuthMethod{ssh.Password(cfg.Password)},
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(), //nolint: backup offsite target, not an interactive shell
-		Timeout:         15 * time.Second,
+		User: cfg.User,
+		Auth: []ssh.AuthMethod{ssh.Password(cfg.Password)},
+		HostKeyCallback: func(host string, remote net.Addr, key ssh.PublicKey) error {
+			seen = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
+			return check(host, remote, key)
+		},
+		HostKeyAlgorithms: algos,
+		Timeout:           15 * time.Second,
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("ssh dial: %w", err)
+		return nil, nil, "", fmt.Errorf("ssh dial: %w", err)
 	}
 	cli, err := sftp.NewClient(conn)
 	if err != nil {
 		conn.Close()
-		return nil, nil, fmt.Errorf("sftp: %w", err)
+		return nil, nil, "", fmt.Errorf("sftp: %w", err)
 	}
-	return cli, func() { cli.Close(); conn.Close() }, nil
+	return cli, func() { cli.Close(); conn.Close() }, seen, nil
 }
 
-// PushOffsite uploads a local backup archive to target.
+// hostKeyPolicy returns the host key check for a pinned key, and the algorithms
+// to ask for so that the server offers that same key again.
+func hostKeyPolicy(pinned string) (ssh.HostKeyCallback, []string, error) {
+	if pinned == "" {
+		return func(string, net.Addr, ssh.PublicKey) error { return nil }, nil, nil
+	}
+	want, _, _, _, err := ssh.ParseAuthorizedKey([]byte(pinned))
+	if err != nil {
+		return nil, nil, fmt.Errorf("stored host key: %w", err)
+	}
+	algos := []string{want.Type()}
+	if want.Type() == ssh.KeyAlgoRSA {
+		algos = []string{ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256, ssh.KeyAlgoRSA}
+	}
+	return func(_ string, _ net.Addr, key ssh.PublicKey) error {
+		if !bytes.Equal(key.Marshal(), want.Marshal()) {
+			return fmt.Errorf("host key changed: expected %s, got %s (if the change is genuine, remove the target and add it again)",
+				ssh.FingerprintSHA256(want), ssh.FingerprintSHA256(key))
+		}
+		return nil
+	}, algos, nil
+}
+
+func hostFingerprint(authorizedKey string) string {
+	key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(authorizedKey))
+	if err != nil {
+		return ""
+	}
+	return ssh.FingerprintSHA256(key)
+}
+
+// openSFTP connects to t, pinning its host key on the first connection.
+func (b *Backup) openSFTP(ctx context.Context, t *store.BackupTarget, cfg TargetConfig) (*sftp.Client, func(), error) {
+	cli, closeFn, seen, err := sftpClient(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	if cfg.HostKey == "" {
+		cfg.HostKey = seen
+		if err := b.saveTargetConfig(ctx, t, cfg); err != nil {
+			closeFn()
+			return nil, nil, fmt.Errorf("pin host key: %w", err)
+		}
+	}
+	t.HostFingerprint = hostFingerprint(cfg.HostKey)
+	return cli, closeFn, nil
+}
+
+func (b *Backup) saveTargetConfig(ctx context.Context, t *store.BackupTarget, cfg TargetConfig) error {
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	enc, err := b.Cipher.Encrypt(string(raw))
+	if err != nil {
+		return err
+	}
+	t.ConfigEnc = enc
+	return b.Store.UpdateBackupTarget(ctx, t)
+}
+
+// PushOffsite uploads a local backup archive to target and records the
+// outcome on the target, so a failing upload is visible in the panel.
 func (b *Backup) PushOffsite(ctx context.Context, info *BackupInfo, t *store.BackupTarget) error {
+	err := b.upload(ctx, info, t)
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	// The request that started a long upload may be gone by now.
+	if serr := b.Store.SetBackupTargetResult(context.WithoutCancel(ctx), t.ID, msg); serr != nil {
+		slog.Error("record offsite backup result", "target", t.Label, "err", serr)
+	}
+	return err
+}
+
+// PushAll pushes info to every enabled target. It returns the targets that now
+// hold the archive and one error for each that does not.
+func (b *Backup) PushAll(ctx context.Context, info *BackupInfo) ([]*store.BackupTarget, []error) {
+	targets, err := b.Store.ListBackupTargets(ctx)
+	if err != nil {
+		return nil, []error{fmt.Errorf("list targets: %w", err)}
+	}
+	var ok []*store.BackupTarget
+	var errs []error
+	for _, t := range targets {
+		if !t.Enabled {
+			continue
+		}
+		if err := b.PushOffsite(ctx, info, t); err != nil {
+			slog.Error("offsite backup push failed", "target", t.Label, "archive", info.Name, "err", err)
+			errs = append(errs, fmt.Errorf("%s: %w", t.Label, err))
+			continue
+		}
+		ok = append(ok, t)
+	}
+	return ok, errs
+}
+
+func (b *Backup) upload(ctx context.Context, info *BackupInfo, t *store.BackupTarget) error {
 	cfg, err := b.decodeTarget(t)
 	if err != nil {
 		return err
@@ -172,62 +300,120 @@ func (b *Backup) PushOffsite(ctx context.Context, info *BackupInfo, t *store.Bac
 		_, err = cli.PutObject(ctx, cfg.Bucket, info.Name, f, info.Size, minio.PutObjectOptions{ContentType: "application/gzip"})
 		return err
 	case store.BackupKindSFTP:
-		cli, closeFn, err := sftpClient(cfg)
+		cli, closeFn, err := b.openSFTP(ctx, t, cfg)
 		if err != nil {
 			return err
 		}
 		defer closeFn()
 		if cfg.Path != "" {
 			if err := cli.MkdirAll(cfg.Path); err != nil {
-				return err
+				return fmt.Errorf("create remote path: %w", err)
 			}
 		}
-		dst, err := cli.Create(filepath.Join(cfg.Path, info.Name))
-		if err != nil {
+		// Upload under a name retention ignores, and only give it the archive
+		// name once it is known to be complete.
+		final := path.Join(cfg.Path, info.Name)
+		partial := path.Join(cfg.Path, "."+info.Name+".partial")
+		if err := writeRemote(cli, partial, f, info.Size); err != nil {
+			_ = cli.Remove(partial)
 			return err
 		}
-		defer dst.Close()
-		_, err = io.Copy(dst, f)
-		return err
+		if err := cli.Rename(partial, final); err != nil {
+			_ = cli.Remove(partial)
+			return fmt.Errorf("rename upload: %w", err)
+		}
+		return nil
 	}
 	return errors.New("unknown target kind")
 }
 
-// ApplyRetention deletes local backups older than each enabled target's
-// retention window, and does the same on the remote side of that target.
-func (b *Backup) ApplyRetention(ctx context.Context) error {
+func writeRemote(cli *sftp.Client, name string, src io.Reader, size int64) error {
+	dst, err := cli.Create(name)
+	if err != nil {
+		return fmt.Errorf("create remote file: %w", err)
+	}
+	_, err = io.Copy(dst, src)
+	// A full disk or quota can surface only when the file is closed.
+	if cerr := dst.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return fmt.Errorf("upload: %w", err)
+	}
+	st, err := cli.Stat(name)
+	if err != nil {
+		return fmt.Errorf("verify upload: %w", err)
+	}
+	if st.Size() != size {
+		return fmt.Errorf("upload incomplete: %d of %d bytes", st.Size(), size)
+	}
+	return nil
+}
+
+type archiveFile struct {
+	Name    string
+	ModTime time.Time
+}
+
+// expiredArchives returns the names of the backup archives older than cutoff.
+// The newest full backup is never one of them, however old it is: when new
+// backups stop arriving, the last good one has to survive.
+func expiredArchives(files []archiveFile, cutoff time.Time) []string {
+	var newestFull archiveFile
+	for _, f := range files {
+		if isArchive(f.Name) && strings.HasPrefix(f.Name, "aegis-full-") && f.ModTime.After(newestFull.ModTime) {
+			newestFull = f
+		}
+	}
+	var out []string
+	for _, f := range files {
+		if isArchive(f.Name) && f.Name != newestFull.Name && f.ModTime.Before(cutoff) {
+			out = append(out, f.Name)
+		}
+	}
+	return out
+}
+
+func isArchive(name string) bool {
+	return strings.HasPrefix(name, "aegis-") && strings.HasSuffix(name, ".tar.gz")
+}
+
+// ApplyRetention expires old archives: remotely only on the targets in pushed,
+// which have just received a new one, and locally by the shortest window of any
+// enabled target (no enabled target = keep local backups indefinitely).
+func (b *Backup) ApplyRetention(ctx context.Context, pushed []*store.BackupTarget) error {
 	targets, err := b.Store.ListBackupTargets(ctx)
 	if err != nil {
 		return err
 	}
-	local, err := b.List()
-	if err != nil {
-		return err
-	}
-	// Local retention: the shortest configured retention window across
-	// enabled targets governs how long local copies stick around (0/no
-	// targets = keep local backups indefinitely, matching today's behavior).
+	var errs []error
 	shortest := 0
 	for _, t := range targets {
-		if !t.Enabled {
-			continue
-		}
-		if shortest == 0 || t.RetentionDays < shortest {
+		if t.Enabled && (shortest == 0 || t.RetentionDays < shortest) {
 			shortest = t.RetentionDays
 		}
+	}
+	for _, t := range pushed {
 		if err := b.applyRemoteRetention(ctx, t); err != nil {
-			return fmt.Errorf("retention on %s: %w", t.Label, err)
+			errs = append(errs, fmt.Errorf("retention on %s: %w", t.Label, err))
 		}
 	}
 	if shortest > 0 {
-		cutoff := time.Now().AddDate(0, 0, -shortest)
-		for _, info := range local {
-			if info.CreatedAt.Before(cutoff) {
-				_ = os.Remove(info.Path)
+		local, err := b.List()
+		if err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+		files := make([]archiveFile, len(local))
+		for i, info := range local {
+			files[i] = archiveFile{info.Name, info.CreatedAt}
+		}
+		for _, name := range expiredArchives(files, time.Now().AddDate(0, 0, -shortest)) {
+			if err := os.Remove(filepath.Join(b.Cfg.BackupDir, name)); err != nil {
+				errs = append(errs, err)
 			}
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (b *Backup) applyRemoteRetention(ctx context.Context, t *store.BackupTarget) error {
@@ -236,6 +422,8 @@ func (b *Backup) applyRemoteRetention(ctx context.Context, t *store.BackupTarget
 		return err
 	}
 	cutoff := time.Now().AddDate(0, 0, -t.RetentionDays)
+	var files []archiveFile
+	var errs []error
 	switch t.Kind {
 	case store.BackupKindS3, store.BackupKindB2:
 		cli, err := s3Client(cfg)
@@ -244,34 +432,40 @@ func (b *Backup) applyRemoteRetention(ctx context.Context, t *store.BackupTarget
 		}
 		for obj := range cli.ListObjects(ctx, cfg.Bucket, minio.ListObjectsOptions{Prefix: "aegis-"}) {
 			if obj.Err != nil {
-				continue
+				// An incomplete listing could hide the newest full backup.
+				return obj.Err
 			}
-			if obj.LastModified.Before(cutoff) {
-				_ = cli.RemoveObject(ctx, cfg.Bucket, obj.Key, minio.RemoveObjectOptions{})
+			files = append(files, archiveFile{obj.Key, obj.LastModified})
+		}
+		for _, name := range expiredArchives(files, cutoff) {
+			if err := cli.RemoveObject(ctx, cfg.Bucket, name, minio.RemoveObjectOptions{}); err != nil {
+				errs = append(errs, err)
 			}
 		}
-		return nil
 	case store.BackupKindSFTP:
-		cli, closeFn, err := sftpClient(cfg)
+		cli, closeFn, err := b.openSFTP(ctx, t, cfg)
 		if err != nil {
 			return err
 		}
 		defer closeFn()
-		entries, err := cli.ReadDir(cfg.Path)
+		dir := cfg.Path
+		if dir == "" {
+			dir = "."
+		}
+		entries, err := cli.ReadDir(dir)
 		if err != nil {
 			return err
 		}
 		for _, e := range entries {
-			if !strings.HasPrefix(e.Name(), "aegis-") {
-				continue
-			}
-			if e.ModTime().Before(cutoff) {
-				_ = cli.Remove(filepath.Join(cfg.Path, e.Name()))
+			files = append(files, archiveFile{e.Name(), e.ModTime()})
+		}
+		for _, name := range expiredArchives(files, cutoff) {
+			if err := cli.Remove(path.Join(dir, name)); err != nil {
+				errs = append(errs, err)
 			}
 		}
-		return nil
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // AutoBackup is a daily ticker: creates a full backup, pushes it to every
@@ -296,16 +490,28 @@ func (b *Backup) runScheduled(ctx context.Context) {
 	}
 	info, err := b.Create(ctx, "full", 0)
 	if err != nil {
+		slog.Error("scheduled backup failed", "err", err)
+		b.recordFailure(ctx, "backup was not created: "+err.Error())
 		return
 	}
+	pushed, _ := b.PushAll(ctx, info)
+	if err := b.ApplyRetention(ctx, pushed); err != nil {
+		slog.Error("backup retention failed", "err", err)
+	}
+}
+
+// recordFailure marks every enabled target when there is nothing to push.
+func (b *Backup) recordFailure(ctx context.Context, msg string) {
 	targets, err := b.Store.ListBackupTargets(ctx)
 	if err != nil {
+		slog.Error("list backup targets", "err", err)
 		return
 	}
 	for _, t := range targets {
 		if t.Enabled {
-			_ = b.PushOffsite(ctx, info, t)
+			if err := b.Store.SetBackupTargetResult(ctx, t.ID, msg); err != nil {
+				slog.Error("record offsite backup result", "target", t.Label, "err", err)
+			}
 		}
 	}
-	_ = b.ApplyRetention(ctx)
 }

@@ -356,6 +356,11 @@ CREATE TABLE IF NOT EXISTS ips (
 	if err := s.addColumnIfMissing(ctx, "users", "suspended_by_quota", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return fmt.Errorf("migrate users.suspended_by_quota: %w", err)
 	}
+	for _, col := range []string{"last_ok_at", "last_error"} {
+		if err := s.addColumnIfMissing(ctx, "backup_targets", col, "TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("migrate backup_targets.%s: %w", col, err)
+		}
+	}
 	// TOTP two-factor auth: opt-in per account, so every existing user comes
 	// back with totp_enabled=0 (unchanged login behaviour) until they enroll.
 	for _, c := range []struct{ col, def string }{

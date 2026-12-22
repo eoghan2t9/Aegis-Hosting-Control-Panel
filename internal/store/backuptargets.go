@@ -4,12 +4,12 @@ import "context"
 
 // --- backup targets ---------------------------------------------------------
 
-const backupTargetCols = `id, kind, label, config_enc, retention_days, enabled, created_at`
+const backupTargetCols = `id, kind, label, config_enc, retention_days, enabled, created_at, last_ok_at, last_error`
 
 func scanBackupTarget(row interface{ Scan(...any) error }) (*BackupTarget, error) {
 	var t BackupTarget
 	var enabled, created interface{}
-	if err := row.Scan(&t.ID, &t.Kind, &t.Label, &t.ConfigEnc, &t.RetentionDays, &enabled, &created); err != nil {
+	if err := row.Scan(&t.ID, &t.Kind, &t.Label, &t.ConfigEnc, &t.RetentionDays, &enabled, &created, &t.LastOKAt, &t.LastError); err != nil {
 		return nil, wrapErr(err)
 	}
 	t.Enabled = getBool(enabled)
@@ -58,6 +58,18 @@ func (s *Store) GetBackupTarget(ctx context.Context, id int64) (*BackupTarget, e
 func (s *Store) UpdateBackupTarget(ctx context.Context, t *BackupTarget) error {
 	_, err := s.db.ExecContext(ctx, "UPDATE backup_targets SET label=?, config_enc=?, retention_days=?, enabled=? WHERE id=?",
 		t.Label, t.ConfigEnc, t.RetentionDays, t.Enabled, t.ID)
+	return wrapErr(err)
+}
+
+// SetBackupTargetResult records the outcome of an offsite push. An empty
+// errMsg marks success and stamps last_ok_at; a failure keeps the old stamp.
+func (s *Store) SetBackupTargetResult(ctx context.Context, id int64, errMsg string) error {
+	var err error
+	if errMsg == "" {
+		_, err = s.db.ExecContext(ctx, "UPDATE backup_targets SET last_ok_at=?, last_error='' WHERE id=?", now(), id)
+	} else {
+		_, err = s.db.ExecContext(ctx, "UPDATE backup_targets SET last_error=? WHERE id=?", errMsg, id)
+	}
 	return wrapErr(err)
 }
 

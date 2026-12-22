@@ -61,6 +61,8 @@ type BackupInfo struct {
 	Name      string    `json:"name"`
 	Size      int64     `json:"size"`
 	CreatedAt time.Time `json:"created_at"`
+	// PushErrors lists the offsite targets that did not receive a new backup.
+	PushErrors []string `json:"push_errors,omitempty"`
 }
 
 func NewBackup(cfg *config.Config, st *store.Store, db *Databases, ftp *FTP, web *WebServer, php *PHP, auth PasswordSetter, cipher *Cipher) *Backup {
@@ -120,11 +122,23 @@ func (b *Backup) Create(ctx context.Context, scope string, userID int64) (*Backu
 
 	name := fmt.Sprintf("aegis-%s-%s.tar.gz", scope, b.stamp())
 	outPath := filepath.Join(b.Cfg.BackupDir, name)
-	if _, err := RunTimeout(backupTarTimeout, "tar", "czf", outPath, "-C", staging, "."); err != nil {
+	// Written under a name List ignores, so a half-written archive can never be
+	// mistaken for a backup (or kept by retention as the newest full one).
+	partial := outPath + ".partial"
+	defer os.Remove(partial)
+	if _, err := RunTimeout(backupTarTimeout, "tar", "czf", partial, "-C", staging, "."); err != nil {
 		return nil, fmt.Errorf("tar: %w", err)
 	}
-	_ = os.Chmod(outPath, 0o600)
-	info, _ := os.Stat(outPath)
+	if err := os.Chmod(partial, 0o600); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(partial, outPath); err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(outPath)
+	if err != nil {
+		return nil, err
+	}
 	return &BackupInfo{Path: outPath, Name: name, Size: info.Size(), CreatedAt: m.GeneratedAt}, nil
 }
 

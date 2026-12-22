@@ -287,6 +287,13 @@ type BackupTarget struct {
 	RetentionDays int       `json:"retention_days"`
 	Enabled       bool      `json:"enabled"`
 	CreatedAt     time.Time `json:"created_at"`
+	// Outcome of the most recent offsite push: LastError is empty when it
+	// succeeded; LastOKAt is the last time one did.
+	LastOKAt  string `json:"last_ok_at,omitempty"`
+	LastError string `json:"last_error,omitempty"`
+	// HostFingerprint is the pinned SSH host key of an sftp target. It comes
+	// from the encrypted config, not from a column of its own.
+	HostFingerprint string `json:"host_fingerprint,omitempty"`
 }
 
 // LoginAttempt is one row of the login-throttling log.

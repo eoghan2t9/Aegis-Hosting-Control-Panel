@@ -3,6 +3,11 @@ import { p } from "../base.js";
 import { api, qs } from "../api.js";
 import { icon, esc, toast, confirmDialog, promptDialog, fmtBytes, fmtAgo, pageHead, loading } from "../ui.js";
 
+function toastBackup(info) {
+  if (info.push_errors?.length) toast(`Backup ${info.name} created, but the offsite copy failed: ${info.push_errors.join("; ")}`, "err");
+  else toast("Backup created: " + info.name);
+}
+
 addRoute("/backups", {
   title: "Backups",
   icon: "archive",
@@ -53,7 +58,7 @@ addRoute("/backups", {
       if (!ok) return;
       try {
         const info = await api.post("/backups", { scope: "full" });
-        toast("Backup created: " + info.name);
+        toastBackup(info);
         refresh();
       } catch (ex) { toast(ex.message, "err"); }
     };
@@ -67,7 +72,7 @@ addRoute("/backups", {
       if (!vals) return;
       try {
         const info = await api.post("/backups", { scope: "user", user_id: +vals.user_id });
-        toast("Backup created: " + info.name);
+        toastBackup(info);
         refresh();
       } catch (ex) { toast(ex.message, "err"); }
     };
@@ -93,11 +98,15 @@ async function renderTargets(view) {
         </div>
       </div>
       <div id="targets-root">${targets.length ? `<div class="tbl-wrap"><table class="tbl">
-        <thead><tr><th>Label</th><th>Kind</th><th>Retention</th><th></th></tr></thead>
+        <thead><tr><th>Label</th><th>Kind</th><th>Retention</th><th>Last upload</th><th></th></tr></thead>
         <tbody>${targets.map((t) => `<tr data-id="${t.id}">
           <td>${esc(t.label || "(unlabeled)")}</td>
           <td class="mono small">${esc(t.kind)}</td>
           <td class="small dim">${t.retention_days} days</td>
+          <td class="small">${t.last_error
+            ? `<b style="color:var(--danger, #c0392b)">Failed:</b> ${esc(t.last_error)}<br>` : ""}<span class="dim">${t.last_ok_at
+            ? "Succeeded " + fmtAgo(t.last_ok_at) : "Never succeeded"}</span>${t.host_fingerprint
+            ? `<br><span class="mono dim">Host key ${esc(t.host_fingerprint)}</span>` : ""}</td>
           <td><button class="btn btn-ghost act-del-target" title="Remove">${icon("trash")}</button></td>
         </tr>`).join("")}</tbody></table></div>`
         : '<p class="small dim">No offsite targets. Backups stay local only.</p>'}</div>
