@@ -173,7 +173,10 @@ func sftpClient(cfg TargetConfig) (*sftp.Client, func(), string, error) {
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("ssh dial: %w", err)
 	}
-	cli, err := sftp.NewClient(conn)
+	// Waiting for a reply to every 32 KB packet takes hours for a large archive.
+	// A failed upload is removed and a finished one is size-checked, so
+	// out-of-order writes cannot leave a bad archive behind.
+	cli, err := sftp.NewClient(conn, sftp.UseConcurrentWrites(true))
 	if err != nil {
 		conn.Close()
 		return nil, nil, "", fmt.Errorf("sftp: %w", err)
@@ -361,7 +364,7 @@ type archiveFile struct {
 func expiredArchives(files []archiveFile, cutoff time.Time) []string {
 	var newestFull archiveFile
 	for _, f := range files {
-		if isArchive(f.Name) && strings.HasPrefix(f.Name, "aegis-full-") && f.ModTime.After(newestFull.ModTime) {
+		if isFullArchive(f.Name) && f.ModTime.After(newestFull.ModTime) {
 			newestFull = f
 		}
 	}
@@ -374,13 +377,19 @@ func expiredArchives(files []archiveFile, cutoff time.Time) []string {
 	return out
 }
 
+func isFullArchive(name string) bool {
+	return isArchive(name) && strings.HasPrefix(name, "aegis-full-")
+}
+
 func isArchive(name string) bool {
 	return strings.HasPrefix(name, "aegis-") && strings.HasSuffix(name, ".tar.gz")
 }
 
-// ApplyRetention expires old archives: remotely only on the targets in pushed,
-// which have just received a new one, and locally by the shortest window of any
-// enabled target (no enabled target = keep local backups indefinitely).
+// ApplyRetention expires old archives. Remotely each target in pushed, which
+// has just received a new one, keeps its own number of days. Locally only the
+// newest full backup is kept (they are too large to stack up, the history lives
+// on the targets); other archives follow the shortest window of any enabled
+// target, or stay indefinitely when there is none.
 func (b *Backup) ApplyRetention(ctx context.Context, pushed []*store.BackupTarget) error {
 	targets, err := b.Store.ListBackupTargets(ctx)
 	if err != nil {
@@ -398,22 +407,43 @@ func (b *Backup) ApplyRetention(ctx context.Context, pushed []*store.BackupTarge
 			errs = append(errs, fmt.Errorf("retention on %s: %w", t.Label, err))
 		}
 	}
-	if shortest > 0 {
-		local, err := b.List()
-		if err != nil {
-			return errors.Join(append(errs, err)...)
-		}
-		files := make([]archiveFile, len(local))
-		for i, info := range local {
-			files[i] = archiveFile{info.Name, info.CreatedAt}
-		}
-		for _, name := range expiredArchives(files, time.Now().AddDate(0, 0, -shortest)) {
-			if err := os.Remove(filepath.Join(b.Cfg.BackupDir, name)); err != nil {
-				errs = append(errs, err)
-			}
+	local, err := b.List()
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	files := make([]archiveFile, len(local))
+	for i, info := range local {
+		files[i] = archiveFile{info.Name, info.CreatedAt}
+	}
+	for _, name := range expiredLocalArchives(files, shortest, time.Now()) {
+		if err := os.Remove(filepath.Join(b.Cfg.BackupDir, name)); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// expiredLocalArchives returns the local archives to delete: every full backup
+// but the newest, and other archives older than days (0 = keep them).
+func expiredLocalArchives(files []archiveFile, days int, now time.Time) []string {
+	var newest archiveFile
+	for _, f := range files {
+		if isFullArchive(f.Name) && f.ModTime.After(newest.ModTime) {
+			newest = f
+		}
+	}
+	var out []string
+	for _, f := range files {
+		switch {
+		case isFullArchive(f.Name):
+			if f.Name != newest.Name {
+				out = append(out, f.Name)
+			}
+		case isArchive(f.Name) && days > 0 && f.ModTime.Before(now.AddDate(0, 0, -days)):
+			out = append(out, f.Name)
+		}
+	}
+	return out
 }
 
 func (b *Backup) applyRemoteRetention(ctx context.Context, t *store.BackupTarget) error {
@@ -493,17 +523,8 @@ func (b *Backup) runScheduled(ctx context.Context) {
 		return
 	}
 	defer b.running.Store(false)
-	// Retention only touches the targets that received this backup.
-	info, err := b.Create(ctx, "full", 0)
-	if err != nil {
-		slog.Error("scheduled backup failed", "err", err)
-		b.recordFailure(ctx, "backup was not created: "+err.Error())
-		return
-	}
-	pushed, _ := b.PushAll(ctx, info)
-	if err := b.ApplyRetention(ctx, pushed); err != nil {
-		slog.Error("backup retention failed", "err", err)
-	}
+	// createAndPush logs and records its own failures.
+	_, _ = b.createAndPush(ctx, "full", 0)
 }
 
 // recordFailure marks every enabled target when there is nothing to push.

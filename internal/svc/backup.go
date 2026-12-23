@@ -55,8 +55,8 @@ func (b *Backup) Start(ctx context.Context, scope string, userID int64, done fun
 	return nil
 }
 
-// createAndPush makes a backup and copies it to every enabled target,
-// recording a failure to create it on those targets.
+// createAndPush makes a backup, copies it to every enabled target and applies
+// retention, recording a failure to create it on those targets.
 func (b *Backup) createAndPush(ctx context.Context, scope string, userID int64) (*BackupInfo, error) {
 	info, err := b.Create(ctx, scope, userID)
 	if err != nil {
@@ -64,7 +64,11 @@ func (b *Backup) createAndPush(ctx context.Context, scope string, userID int64) 
 		b.recordFailure(ctx, "backup was not created: "+err.Error())
 		return nil, err
 	}
-	_, errs := b.PushAll(ctx, info)
+	pushed, errs := b.PushAll(ctx, info)
+	// The backup itself succeeded, so a failed clean-up is only logged.
+	if err := b.ApplyRetention(ctx, pushed); err != nil {
+		slog.Error("backup retention failed", "err", err)
+	}
 	return info, errors.Join(errs...)
 }
 

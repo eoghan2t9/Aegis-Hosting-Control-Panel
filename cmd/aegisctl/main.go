@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -66,6 +67,7 @@ FTP & databases
 Backups
   backup create [--user NAME]               (full backup by default)
   backup list
+  backup push [NAME]          upload a backup (default: newest full) to the targets
   backup restore FILE
 
 Security
@@ -839,7 +841,7 @@ func cmdDB(ctx context.Context, args []string) error {
 
 func cmdBackup(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("backup: expected create|list|restore")
+		return fmt.Errorf("backup: expected create|list|push|restore")
 	}
 	_, st, ss, err := wire()
 	if err != nil {
@@ -874,6 +876,12 @@ func cmdBackup(ctx context.Context, args []string) error {
 			fmt.Printf("%-48s %d bytes  %s\n", b.Name, b.Size, b.CreatedAt.Format("2006-01-02 15:04"))
 		}
 		return nil
+	case "push":
+		name := ""
+		if len(args) > 1 {
+			name = args[1]
+		}
+		return pushBackup(ctx, ss.backup, name)
 	case "restore":
 		if len(args) < 2 {
 			return fmt.Errorf("backup restore FILE")
@@ -886,6 +894,32 @@ func cmdBackup(ctx context.Context, args []string) error {
 	default:
 		return fmt.Errorf("backup: unknown subcommand")
 	}
+}
+
+// pushBackup uploads an archive that already exists, then applies retention.
+func pushBackup(ctx context.Context, b *svc.Backup, name string) error {
+	items, err := b.List() // newest first
+	if err != nil {
+		return err
+	}
+	for _, info := range items {
+		if info.Name != name && (name != "" || !strings.HasPrefix(info.Name, "aegis-full-")) {
+			continue
+		}
+		fmt.Printf("uploading %s (%d bytes)\n", info.Name, info.Size)
+		pushed, errs := b.PushAll(ctx, &info)
+		for _, t := range pushed {
+			fmt.Printf("uploaded and size-checked on %s\n", t.Label)
+		}
+		if len(pushed) == 0 && len(errs) == 0 {
+			return fmt.Errorf("no enabled backup target, nothing uploaded")
+		}
+		if len(pushed) > 0 {
+			errs = append(errs, b.ApplyRetention(ctx, pushed))
+		}
+		return errors.Join(errs...)
+	}
+	return fmt.Errorf("backup not found")
 }
 
 // -- helpers -----------------------------------------------------------------------

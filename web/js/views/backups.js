@@ -92,6 +92,7 @@ async function renderTargets(view) {
           <button class="btn btn-sm" id="btn-target">${icon("plus")} Add target</button>
         </div>
       </div>
+      <p class="small dim">This server keeps only the newest full backup. Each target keeps its own number of days.</p>
       <div id="targets-root">${targets.length ? `<div class="tbl-wrap"><table class="tbl">
         <thead><tr><th>Label</th><th>Kind</th><th>Retention</th><th>Last upload</th><th></th></tr></thead>
         <tbody>${targets.map((t) => `<tr data-id="${t.id}">

@@ -207,7 +207,7 @@ make test && make vet   # go test ./... && go vet ./...
 - **Full or per-account** `tar.gz` archives: home directories, database dumps,
   FTP logins, domains and DNS records, plus a JSON manifest (secrets are redacted).
 - **Scheduled backups** with **remote targets** — **S3, Backblaze B2 and SFTP** —
-  and per-target retention.
+  and per-target retention. The server itself keeps only the newest full backup.
 - One-click **restore** that recreates accounts.
 
 ### ⏱️ Automation & integrations

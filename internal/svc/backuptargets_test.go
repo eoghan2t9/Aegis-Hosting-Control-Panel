@@ -29,6 +29,26 @@ func TestExpiredArchivesKeepsNewestFull(t *testing.T) {
 	}
 }
 
+func TestExpiredLocalArchivesKeepsOneFull(t *testing.T) {
+	now := time.Now()
+	day := func(n int) time.Time { return now.AddDate(0, 0, -n) }
+	files := []archiveFile{
+		{"aegis-full-20260101-000000.tar.gz", day(2)},
+		{"aegis-full-20260102-000000.tar.gz", day(1)},
+		{"aegis-user-20260103-000000.tar.gz", day(8)},
+		{"aegis-user-20260109-000000.tar.gz", day(1)},
+		{"holiday.tar.gz", day(30)},
+	}
+	for days, want := range map[int][]string{
+		0: {"aegis-full-20260101-000000.tar.gz"},
+		3: {"aegis-full-20260101-000000.tar.gz", "aegis-user-20260103-000000.tar.gz"},
+	} {
+		if got := expiredLocalArchives(files, days, now); !slices.Equal(got, want) {
+			t.Errorf("days=%d: expired = %v, want %v", days, got, want)
+		}
+	}
+}
+
 func testHostKey(t *testing.T) ssh.PublicKey {
 	t.Helper()
 	pub, _, err := ed25519.GenerateKey(rand.Reader)
